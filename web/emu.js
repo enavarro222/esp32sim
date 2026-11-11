@@ -123,6 +123,9 @@
     catch (err) { setStatus(err.message); return; }
     const ok = await ask('created', { op: 'create', board: cfg.board, smoothDisplay: cfg.smoothDisplay === true, imuMotion: cfg.imuMotion | 0, flash_mb: cfg.flash_mb, psram_mb: cfg.psram_mb, jit: q.get('jit') !== '0', experiments });
     if (!ok) { setStatus('could not create emulator: check board and memory sizes (maximum 32 MiB)'); return; }
+    // the virtual controller hooks the application ELF: keep a copy, the loads transfer the buffers
+    const bleElf = cfg.ble ? files.find(([kind]) => kind === 'elf')?.[1].slice(0) : null;
+    if (cfg.ble && !bleElf) { setStatus('"ble" needs the application ELF'); return; }
     for (const [kind, data, at] of files) {
       // `c6:KIND` is the co-processor's image (the module's COPROC_KIND bit), as is a flash offset with bit 31 set
       const k = kind.startsWith('c6:') ? KINDS[kind.slice(3)] | 0x100 : KINDS[kind];
@@ -131,6 +134,7 @@
       if (!good) { setStatus('failed to load ' + (at !== undefined ? 'flash@0x' + at.toString(16) : kind) + ' (see console)'); return; }
     }
     for (const st of cfg.stubs || []) post({ op: 'stub', spec: stubSpec(st, cfg.symbols) });
+    if (bleElf) post({ op: 'ble', data: bleElf }, [bleElf]);
     // one access point per line; with WiFi the station's frames go to the Network panel, as with --web
     if (cfg.wifi) post({ op: 'wifi', spec: cfg.wifi, netmon: true });
     if (cfg.wifiNearby) post({ op: 'wifi-nearby', spec: cfg.wifiNearby });
@@ -196,7 +200,7 @@
       for (const [kind, u] of Object.entries((man.coproc || {}).files || {})) { const r = await fetch(`wasm/fw/${u}`, { cache: 'no-cache' }); if (!r.ok) { fail(missing(u, r.status)); return; } files.push(['c6:' + kind, await r.arrayBuffer()]); }
       for (const [off, u] of Object.entries((man.coproc || {}).flash_at || {})) { const r = await fetch(`wasm/fw/${u}`, { cache: 'no-cache' }); if (!r.ok) { fail(missing(u, r.status)); return; } files.push(['flash', await r.arrayBuffer(), (parseInt(off, 16) | 0x80000000) >>> 0]); }
       // `wifi`: an access point or a list of them; `wifi_nearby`: the networks around them (--wifi-nearby specs)
-      const cfg = { board: man.board, flash_mb: man.flash_mb || 8, psram_mb: man.psram_mb ?? 2, wifi: [].concat(man.wifi || []).join('\n'), wifiNearby: [].concat(man.wifi_nearby || []).join('\n'), stubs: man.stubs || [], symbols: man.symbols || {}, appDirect: !!man.app_direct, nodes: man.nodes, slice_ns: man.slice_ns, imuMotion: man.imu_motion | 0 };
+      const cfg = { board: man.board, flash_mb: man.flash_mb || 8, psram_mb: man.psram_mb ?? 2, wifi: [].concat(man.wifi || []).join('\n'), wifiNearby: [].concat(man.wifi_nearby || []).join('\n'), stubs: man.stubs || [], symbols: man.symbols || {}, ble: !!man.ble, appDirect: !!man.app_direct, nodes: man.nodes, slice_ns: man.slice_ns, imuMotion: man.imu_motion | 0 };
       const nodeFiles = [];
       for (const node of man.nodes || []) { const own = []; for (const [kind, url] of Object.entries(node.files || {})) for (const u of [].concat(url)) { const r = await fetch(`wasm/fw/${u}`, { cache: 'no-cache' }); if (!r.ok) { fail(missing(u, r.status)); return; } own.push([kind, await r.arrayBuffer()]); } nodeFiles.push(own); }
       const wait = () => ready ? (man.nodes ? bootNet(cfg, files, nodeFiles) : boot(cfg, files)) : setTimeout(wait, 50);
