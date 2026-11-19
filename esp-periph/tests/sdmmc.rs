@@ -211,6 +211,47 @@ fn erase_zeroes_blocks() {
 
 }
 
+/// An eMMC (`SdCardConfig::mmc`), identified as opencc600 and ESP-IDF's sdmmc_init_mmc do
+/// (JESD84-B51): CMD1 until ready in sector mode, CMD2, CMD3 with the host's RCA, CMD7, the
+/// EXT_CSD over CMD8, then CMD6 to the 4-bit bus; SD's ACMD41 and CMD55 are illegal there.
+#[test]
+fn an_emmc_is_identified_by_cmd1_and_switches_its_bus_through_ext_csd() {
+    let mut c = SdCard::with_config(Box::new(MemStore(image())), SdCardConfig { mmc: true, ..Default::default() }).unwrap();
+    assert_eq!(c.command(0, 0, 0), Err(SdCmdError::NoResponse));
+    assert_eq!(c.command(0, 55, 0), Err(SdCmdError::NoResponse), "no application commands");
+    assert_eq!(c.command(0, 8, 0x1aa), Err(SdCmdError::NoResponse), "no SEND_IF_COND in idle");
+    let mut polls = 0;
+    let ocr = loop {
+        let ocr = short(c.command(0, 1, 0x40ff_8080));
+        polls += 1;
+        if ocr & 1 << 31 != 0 { break ocr; }
+        assert!(polls < 10);
+    };
+    assert_eq!(ocr >> 29 & 3, 2, "sector access mode");
+    assert!(matches!(c.command(0, 2, 0), Ok(SdResponse::Long(_))));
+    short(c.command(0, 3, 1 << 16));
+    assert_eq!(c.rca(), 1, "the host's address");
+    let r1 = short(c.command(0, 7, 1 << 16));
+    assert_eq!(state(r1), CardState::Stby as u32);
+    short(c.command(0, 8, 0));
+    let mut ext = [0u8; 512];
+    c.read_data(0, &mut ext).unwrap();
+    assert_eq!(u32::from_le_bytes(ext[212..216].try_into().unwrap()) as u64, c.blocks(), "SEC_COUNT");
+    assert_eq!((ext[183], c.bus_width()), (0, Some(1)));
+    short(c.command(0, 6, 3 << 24 | 183 << 16 | 1 << 8));
+    assert_eq!(c.bus_width(), Some(4));
+    let r1 = short(c.command(0, 13, 1 << 16));
+    assert_eq!((state(r1), r1 & 1 << 7), (CardState::Tran as u32, 0), "switched, no SWITCH_ERROR");
+    short(c.command(0, 6, 3 << 24 | 183 << 16 | 2 << 8));
+    assert_eq!(short(c.command(0, 13, 1 << 16)) & 1 << 7, 1 << 7, "no 8-bit bus: SWITCH_ERROR");
+    short(c.command(0, 24, 3));
+    c.write_data(0, &[0x5a; 512]).unwrap();
+    short(c.command(0, 17, 3));
+    let mut back = [0u8; 512];
+    c.read_data(0, &mut back).unwrap();
+    assert_eq!(back, [0x5a; 512]);
+}
+
 /// A card with a programming time: DAT0 stays busy for that long in emulated time after a
 /// write, looking does not shorten it, and a read sent meanwhile is illegal, the next CMD13
 /// reporting ILLEGAL_COMMAND in prg (0x400e00), as a card does while it programs.

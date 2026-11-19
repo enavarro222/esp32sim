@@ -3,6 +3,11 @@
 //! responses of §4.9, the card status of §4.10.1 and the registers of chapter 5. It is a high
 //! capacity card (CSD version 2.0, block addressing, 512-byte blocks) of the image's size, in
 //! default or high speed, 1- or 4-bit, without UHS-I, locking or write protection.
+//!
+//! With `SdCardConfig::mmc` it is an eMMC instead, after JEDEC JESD84-B51 (eMMC below): a
+//! sector-addressed device of the image's size, whose identification is CMD1 and CMD3 with the
+//! host's RCA, whose EXT_CSD is read with CMD8 and written a byte at a time with CMD6 (BUS_WIDTH,
+//! HS_TIMING), and which has no application commands.
 use super::{SdCmdError, SdDataError, SdDevice, SdResponse};
 use std::collections::HashMap;
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -149,10 +154,12 @@ pub struct SdCardConfig {
     /// the host's bus takes its time: commands and data at the card clock and width
     /// (`Sdmmc::timed`)
     pub timed_bus: bool,
+    /// an eMMC (JESD84-B51), not an SD card
+    pub mmc: bool,
 }
 impl Default for SdCardConfig {
     /// MID 0 (no manufacturer's), "ES", "SIMSD", revision 1.0, 2024-01.
-    fn default() -> Self { SdCardConfig { prg_ns: 0, init_polls: 1, mid: 0, oid: *b"ES", name: *b"SIMSD", revision: 0x10, serial: None, date: (2024, 1), timed_bus: false } }
+    fn default() -> Self { SdCardConfig { prg_ns: 0, init_polls: 1, mid: 0, oid: *b"ES", name: *b"SIMSD", revision: 0x10, serial: None, date: (2024, 1), timed_bus: false, mmc: false } }
 }
 
 pub struct SdCard {
@@ -167,6 +174,8 @@ pub struct SdCard {
     /// a valid CMD8 since the last reset: the host speaks SD 2.00 and may set HCS
     if_cond: bool,
     init_left: u32,
+    /// eMMC EXT_CSD BUS_WIDTH (183) and HS_TIMING (185), as CMD6 last wrote them
+    mmc_bus_width: u8,
     high_speed: bool,
     wide: bool,
     block_count: Option<u32>,
@@ -195,7 +204,7 @@ impl SdCard {
         // as two cards.
         let serial = config.serial.unwrap_or((blocks as u32).wrapping_mul(0x9e37_79b9) ^ 0x5d1c_0b17);
         let init_left = config.init_polls;
-        Ok(SdCard { store, config, blocks, state: CardState::Idle, rca: 0, status: 0, app_cmd: false, if_cond: false, init_left, high_speed: false, wide: false,
+        Ok(SdCard { store, config, blocks, state: CardState::Idle, rca: 0, status: 0, app_cmd: false, if_cond: false, init_left, mmc_bus_width: 0, high_speed: false, wide: false,
                     block_count: None, erase: (None, None), data: Phase::None, written: 0, busy_until: 0, serial, log: false, commands: 0, blocks_read: 0, blocks_written: 0 })
     }
     pub fn state(&self) -> CardState { self.state }
@@ -273,6 +282,7 @@ impl SdCard {
         self.init_left = self.config.init_polls;
         self.high_speed = false;
         self.wide = false;
+        self.mmc_bus_width = 0;
         self.block_count = None;
         self.erase = (None, None);
         self.data = Phase::None;
@@ -313,6 +323,7 @@ impl SdCard {
         let st = self.state;
         let mine = arg >> 16 == self.rca as u32;
         let tran = st == Tran;
+        if self.config.mmc { if let Some(r) = self.exec_mmc(now, cmd, arg) { return r; } }
         if app && matches!(cmd, 6 | 13 | 22 | 23 | 41 | 42 | 51) { self.status |= APP_CMD; }
         if app {
             match cmd {
@@ -429,6 +440,53 @@ impl SdCard {
         }
     }
 
+    /// EXT_CSD (eMMC §7.4): revision 1.8 (v5.1), the sector count, HS_TIMING and BUS_WIDTH as
+    /// last switched, high speed 52 MHz supported, sector addressing.
+    pub fn ext_csd(&self) -> Vec<u8> {
+        let mut e = vec![0u8; BLOCK];
+        e[192] = 8;                                                     // EXT_CSD_REV: v5.1
+        e[194] = 2;                                                     // CSD_STRUCTURE: v1.2
+        e[196] = 0x03;                                                  // DEVICE_TYPE: HS 26 and 52 MHz
+        e[212..216].copy_from_slice(&(self.blocks as u32).to_le_bytes()); // SEC_COUNT
+        e[183] = self.mmc_bus_width;
+        e[185] = self.high_speed as u8;
+        e
+    }
+
+    /// The commands that differ on an eMMC (eMMC §6.4, §6.6, §6.10.4); `None`: as on an SD card.
+    fn exec_mmc(&mut self, now: u64, cmd: u8, arg: u32) -> Option<Result<Reply, ()>> {
+        use CardState::*;
+        let st = self.state;
+        Some(match cmd {
+            // CMD1 SEND_OP_COND: busy for the configured polls, then ready, sector mode (access mode 10b)
+            1 if st == Idle => {
+                if self.init_left > 0 { self.init_left -= 1; return Some(Ok(Reply::R3(OCR_VOLTAGE | 0x80))); }
+                self.state = Ready;
+                Ok(Reply::R3(OCR_READY | 2 << 29 | OCR_VOLTAGE | 0x80))
+            }
+            // CMD3 SET_RELATIVE_ADDR: the host gives the address
+            3 if st == Ident => { self.rca = (arg >> 16) as u16; self.state = Stby; Ok(Reply::R1) }
+            // CMD6 SWITCH, access 11b (write byte) to BUS_WIDTH 183 (0 one line, 1 four, 2 eight)
+            // or HS_TIMING 185; anything else is refused with SWITCH_ERROR (bit 7)
+            6 if st == Tran => {
+                let (access, index, value) = (arg >> 24 & 3, arg >> 16 & 0xff, (arg >> 8 & 0xff) as u8);
+                match (access, index, value) {
+                    (3, 183, 0 | 1) => { self.mmc_bus_width = value; self.wide = value == 1; }
+                    (3, 185, 0 | 1) => self.high_speed = value == 1,
+                    _ => self.status |= 1 << 7,
+                }
+                self.program(now);
+                Ok(Reply::R1b)
+            }
+            // CMD8 SEND_EXT_CSD: one block of data
+            8 if st == Tran => { self.data = Phase::Read { buf: self.ext_csd(), pos: 0, next: None, left: None }; self.state = Data; Ok(Reply::R1) }
+            8 => Err(()),
+            // no application commands on an eMMC
+            55 | 41 => Err(()),
+            _ => return None,
+        })
+    }
+
     /// R1, R1b and R6 report the card status and clear its reported bits; R2 carries CID or
     /// CSD, R3 the OCR and R7 the interface condition (SD spec §4.9).
     fn respond(&mut self, at: CardState, reply: Reply) -> Option<SdResponse> {
@@ -512,7 +570,7 @@ impl SdDevice for SdCard {
     fn busy(&self, now: u64) -> bool { self.state == CardState::Prg && now < self.busy_until }
     fn busy_until(&self) -> Option<u64> { (self.state == CardState::Prg).then_some(self.busy_until) }
     fn bus_width(&self) -> Option<u8> { Some(if self.wide { 4 } else { 1 }) }
-    fn name(&self) -> &str { "SD card" }
+    fn name(&self) -> &str { if self.config.mmc { "eMMC" } else { "SD card" } }
     fn set_log(&mut self, on: bool) { self.log = on; }
 }
 
