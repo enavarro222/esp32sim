@@ -128,9 +128,73 @@ impl I2cDevice for Cst820 {
     fn read(&mut self) -> u8 { let value = self.reg(self.ptr); self.ptr = self.ptr.wrapping_add(1); self.reads += 1; value }
 }
 
+/// Hynitron CST328 touch controller (the GEOID CC700 Pro's, 0x5A): 16-bit register addresses,
+/// as the vendor's driver and opencc600 (`firmware/src/touch.rs`) read it. The report at 0xD000
+/// is [state, X 11:4, Y 11:4, X 3:0 << 4 | Y 3:0, pressure, fingers, 0xAB], the state's low
+/// nibble 6 while a finger is down; the host acknowledges it by writing 0xAB at 0xD000, which
+/// then reads back until the next report. 0xD045.. holds the chip's information.
+pub struct Cst328 { addr: u16, phase: u8, acked: bool, last_down: bool, touch: std::sync::Arc<std::sync::Mutex<TouchState>>, pub reads: u64 }
+impl Cst328 {
+    pub const ADDRESS: u8 = 0x5a;
+    pub fn new(touch: std::sync::Arc<std::sync::Mutex<TouchState>>) -> Self { Cst328 { addr: 0, phase: 0, acked: false, last_down: false, touch, reads: 0 } }
+    fn reg(&mut self, a: u16) -> u8 {
+        let mut tl = self.touch.lock().expect("CST328 touch state mutex poisoned");
+        if a == 0xd000 { tl.observe(); }
+        let t = *tl;
+        drop(tl);
+        let (x, y) = (t.x.min(0xfff), t.y.min(0xfff));
+        match a {
+            // a press, then its release once, then the acknowledge until the next report
+            0xd000 if t.down || self.last_down => { self.acked = false; self.last_down = t.down; if t.down { 0x06 } else { 0 } }
+            0xd000 if self.acked => 0xab,
+            0xd000 => 0,
+            0xd001 => (x >> 4) as u8,
+            0xd002 => (y >> 4) as u8,
+            0xd003 => ((x & 0xf) << 4 | (y & 0xf)) as u8,
+            0xd004 => if t.down { 0x30 } else { 0 },
+            0xd005 => t.down as u8,
+            0xd006 => 0xab,
+            // information: as the CC700 Pro's chip answers
+            0xd045 => 0x04, 0xd048 => 0x01,
+            _ => 0,
+        }
+    }
+}
+impl I2cDevice for Cst328 {
+    fn start(&mut self, read: bool) -> bool { if !read { self.phase = 0; } true }
+    fn write(&mut self, b: u8) -> bool {
+        match self.phase {
+            0 => { self.addr = (b as u16) << 8; self.phase = 1; }
+            1 => { self.addr |= b as u16; self.phase = 2; }
+            _ => { if self.addr == 0xd000 && b == 0xab { self.acked = true; } self.addr = self.addr.wrapping_add(1); }
+        }
+        true
+    }
+    fn read(&mut self) -> u8 { let v = self.reg(self.addr); self.addr = self.addr.wrapping_add(1); self.reads += 1; v }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cst328_reports_a_touch_at_0xd000_and_its_acknowledge() {
+        let touch: std::sync::Arc<std::sync::Mutex<TouchState>> = Default::default();
+        let mut d = Cst328::new(touch.clone());
+        let report = |d: &mut Cst328| { assert!(d.start(false)); d.write(0xd0); d.write(0x00); assert!(d.start(true)); (0..7).map(|_| d.read()).collect::<Vec<u8>>() };
+        assert_eq!(report(&mut d)[0] & 0xf, 0, "no finger");
+        touch.lock().unwrap().update(145, 172, true);
+        let r = report(&mut d);
+        assert_eq!(r[0] & 0xf, 6);
+        assert_eq!(((r[1] as u16) << 4 | (r[3] >> 4) as u16, (r[2] as u16) << 4 | (r[3] & 0xf) as u16), (145, 172));
+        assert_eq!((r[5], r[6]), (1, 0xab));
+        // acknowledged, then released: the release reads once, then the acknowledge
+        assert!(d.start(false)); for b in [0xd0, 0x00, 0xab] { d.write(b); }
+        touch.lock().unwrap().update(145, 172, false);
+        assert_eq!(report(&mut d)[0], 0, "released");
+        assert!(d.start(false)); for b in [0xd0, 0x00, 0xab] { d.write(b); }
+        assert_eq!(report(&mut d)[0], 0xab);
+    }
 
     fn read_registers(device: &mut Cst820, first: u8, count: usize) -> Vec<u8> {
         assert!(device.start(false));
