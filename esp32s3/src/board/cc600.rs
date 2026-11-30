@@ -11,6 +11,17 @@
 //!     `board usb on|off` plugs or unplugs the USB power, `board battery PERCENT [MV]` sets the
 //!     battery; the nRF power-cycles the ESP32 (see [`nrf::Nrf`]).
 //!
+//! The GEOID CC700 Pro (`cc700pro`, a Magene C606 Pro board) is the same around the ESP32-S3,
+//! but for:
+//!   - the ST7789 on an 8-bit bus: D0–D7 on 4 38 5 48 6 47 7 11, two bus clocks a pixel;
+//!   - the GNSS receiver at 115200;
+//!   - a Hynitron CST328 touch panel on I2C0 (SDA 21, SCL 12) at 0x5A, without interrupt line,
+//!     taking the UI's touches ([`crate::i2c::Cst328`]);
+//!   - an eMMC on the SDMMC host (CLK 13, CMD 14, D0–D3 16 17 18 15), which the CLI puts on the
+//!     slot the firmware routes: `--sd-rw IMG --sd-mmc`;
+//!   - 8 MB of octal PSRAM, which its eFuses say (PSRAM_CAP 1: `--efuse-regs` with
+//!     `0x60007054: 00000008`) and `--psram-mb 8` provides.
+//!
 //! Pins from the open firmware (github.com/enavarro222/opencc600, `firmware/src/bin/main.rs`).
 use esp_soc::board::{BoardModel, VirtualCycle};
 use esp_soc::devices::DcsPanel;
@@ -26,21 +37,36 @@ pub const PIN_KEY0: u8 = 64;
 
 pub struct Cc600 { pub panel: DcsPanel, pub nrf: nrf::Nrf, pub gnss: gnss::Gnss,
                    /// The nRF's GNSS power commands already applied; `None` before the first poll.
-                   gps_seen: Option<u32> }
+                   gps_seen: Option<u32>,
+                   /// the CC700 Pro (see the module's documentation)
+                   pub pro: bool,
+                   pub touch: std::sync::Arc<std::sync::Mutex<crate::i2c::TouchState>> }
 impl Default for Cc600 { fn default() -> Self { Self::new() } }
 
 impl Cc600 {
     pub fn new() -> Self {
-        Cc600 { panel: DcsPanel::st7789(), nrf: nrf::Nrf::new((esp_soc::host::unix_time_ms() / 1000) as i64), gnss: gnss::Gnss::new(), gps_seen: None }
+        Cc600 { panel: DcsPanel::st7789(), nrf: nrf::Nrf::new((esp_soc::host::unix_time_ms() / 1000) as i64), gnss: gnss::Gnss::new(), gps_seen: None,
+                pro: false, touch: Default::default() }
     }
+
+    /// The GEOID CC700 Pro.
+    pub fn pro() -> Self { Cc600 { pro: true, gnss: gnss::Gnss::with_baud(Self::PRO_GNSS_BAUD), ..Self::new() } }
+    const PRO_GNSS_BAUD: u32 = 115_200;
+
+    fn gnss_baud(&self) -> u32 { if self.pro { Self::PRO_GNSS_BAUD } else { gnss::BAUD } }
 }
 impl BoardModel for Cc600 {
-    fn name(&self) -> &'static str { "cc600" }
+    fn name(&self) -> &'static str { if self.pro { "cc700pro" } else { "cc600" } }
+    fn i2c_devices(&mut self) -> Vec<(u8, u8, Box<dyn crate::i2c::I2cDevice>)> {
+        if !self.pro { return Vec::new(); }
+        vec![(0, crate::i2c::Cst328::ADDRESS, Box::new(crate::i2c::Cst328::new(self.touch.clone())))]
+    }
+    fn touch(&mut self, x: u16, y: u16, down: bool) { if self.pro { self.touch.lock().unwrap().update(x, y, down); } }
     fn uses_gpio_edges(&self) -> bool { false }
     fn uses_uart_pins(&self) -> bool { true }
     fn uart_tx(&mut self, cycle: VirtualCycle, route: UartRoute, byte: u8) {
         if route.transmits_on(nrf::TX_PIN) && route.matches_baud(nrf::BAUD) { self.nrf.receive(cycle, byte); }
-        if route.transmits_on(gnss::TX_PIN) && route.matches_baud(gnss::BAUD) { self.gnss.receive(cycle, byte); }
+        if route.transmits_on(gnss::TX_PIN) && route.matches_baud(self.gnss_baud()) { self.gnss.receive(cycle, byte); }
     }
     fn uart_rx(&mut self, cycle: VirtualCycle) -> Vec<UartInput> {
         self.nrf.advance(cycle);
@@ -56,7 +82,7 @@ impl BoardModel for Cc600 {
         self.gps_seen = Some(self.nrf.gps_commands);
         self.gnss.advance(cycle);
         let mut inputs = Vec::new();
-        for (pin, baud, data) in [(nrf::RX_PIN, nrf::BAUD, self.nrf.transmit(cycle)), (gnss::RX_PIN, gnss::BAUD, self.gnss.transmit(cycle))] {
+        for (pin, baud, data) in [(nrf::RX_PIN, nrf::BAUD, self.nrf.transmit(cycle)), (gnss::RX_PIN, self.gnss_baud(), self.gnss.transmit(cycle))] {
             if !data.is_empty() { inputs.push(UartInput::new(pin, baud, data)); }
         }
         inputs

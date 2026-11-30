@@ -45,9 +45,12 @@ fn coord(value: f64, deg_digits: usize, hemis: [char; 2]) -> String {
 }
 
 impl Gnss {
-    pub fn new() -> Self {
+    pub fn new() -> Self { Self::with_baud(BAUD) }
+
+    /// A receiver whose UART runs at `baud` (115200 on the CC700 Pro).
+    pub fn with_baud(baud: u32) -> Self {
         Gnss { on_since: None, ttff_s: 3, position: None, clock_at_zero: 0, next_epoch: 0, line: Vec::new(),
-               wire: Wire::new(BAUD), epochs: 0, commands: 0 }
+               wire: Wire::new(baud), epochs: 0, commands: 0 }
     }
 
     pub fn powered(&self) -> bool { self.on_since.is_some() }

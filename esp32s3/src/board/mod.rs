@@ -4,7 +4,7 @@
 //! WS2812 chains, bit-banged SPI) live in `esp_soc::devices`.
 //!
 //! - `Atech14` — the Atech 14-port motherboard with the Knob, Light Grid and TFT modules
-//! - `Cc600` — GEOID CC600 bike computer (ST7789 on the LCD_CAM i8080 bus)
+//! - `Cc600` — GEOID CC600 bike computer (ST7789 on the LCD_CAM i8080 bus), and the CC700 Pro
 //! - `WaveshareCam` — ESP32-S3-CAM-OV5640
 //! - `WaveshareLcd4b` — ESP32-S3-Touch-LCD-4B
 //! - `WaveshareAmoled18V2` — ESP32-S3-Touch-AMOLED-1.8 V2
@@ -31,6 +31,7 @@ pub fn make_board(name: &str) -> Option<Board> {
     match name {
         "atech14" | "atech" => Some(Box::new(Atech14::new())),
         "cc600" => Some(Box::new(Cc600::new())),
+        "cc700pro" | "cc700-pro" => Some(Box::new(Cc600::pro())),
         "none" | "bare" => Some(Box::new(NoBoard)),
         "stopwatch" | "m5stack-stopwatch" => Some(Box::new(StopWatch::new())),
         "waveshare-cam" | "waveshare" => Some(Box::new(WaveshareCam::new())),
